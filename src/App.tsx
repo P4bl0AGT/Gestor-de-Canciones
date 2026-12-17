@@ -1,4 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react'
+import { downloadJSON, isBackup, pickJSONFile, replaceSetlist, replaceSong } from './backup'
+import type { Section, SectionLine, Setlist, Settings, Song, UUID } from './backup'
+
+export type { Song } from './backup'
 
 /**
  * App – Gestor de Canciones (PWA)
@@ -9,32 +13,6 @@ import React, { useEffect, useMemo, useState } from 'react'
  *   - header con flex-wrap
  *   - <pre> con break-words / max-w-full / overflow-x-auto
  */
-
-// ----------------- Tipos -----------------
-type UUID = string;
-
-type SectionLine = {
-  kind: 'chords' | 'lyrics' | 'mixed';
-  chords?: string;
-  lyrics?: string;
-};
-
-type Section = { id: UUID; name: string; lines: SectionLine[] };
-
-export type Song = {
-  id: UUID;
-  title: string;
-  artist?: string;
-  key: string;
-  preferSharps: boolean;
-  sections: Section[];
-};
-
-type SetlistItem = { songId: UUID; transpose: number };
-
-type Setlist = { id: UUID; name: string; items: SetlistItem[] };
-
-type Settings = { theme: 'light' | 'dark' | 'system'; preferSharpsGlobal: boolean };
 
 // ----------------- Utilidades Música -----------------
 const SHARPS = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"] as const;
@@ -164,11 +142,30 @@ export default function App(){
   function updateSetlist(u:Setlist){ setSetlists(p=>p.map(s=>s.id===u.id?u:s)) }
   function removeSetlist(id:UUID){ setSetlists(p=>p.filter(s=>s.id!==id)); if(selectedSetlistId===id) setSelectedSetlistId(null) }
 
-  function downloadJSON(filename:string, data:unknown){ const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'}); const url=URL.createObjectURL(blob); const a=document.createElement('a'); a.href=url; a.download=filename; a.click(); URL.revokeObjectURL(url) }
-  async function pickJSONFile():Promise<unknown|null>{ return await new Promise(res=>{ const inp=document.createElement('input'); inp.type='file'; inp.accept='application/json'; inp.onchange=()=>{ const f=inp.files?.[0]; if(!f) return res(null); const fr=new FileReader(); fr.onload=()=>{ try{ res(JSON.parse(String(fr.result))) }catch{ res(null) } }; fr.readAsText(f) }; inp.click() }) }
 
   async function exportAll(){ downloadJSON('canciones_setlists.json', { songs, setlists, settings }) }
-  async function importAll(){ const data=await pickJSONFile(); if(!data||typeof data!=='object') return; const o=data as any; if(Array.isArray(o.songs)) setSongs(o.songs); if(Array.isArray(o.setlists)) setSetlists(o.setlists); if(o.settings) setSettings(o.settings) }
+  async function importAll(){
+    const data = await pickJSONFile()
+    if (data === undefined) return
+    if (!isBackup(data)) {
+      window.alert('El archivo no contiene una copia válida del Gestor de Canciones.')
+      return
+    }
+    const { songs: importedSongs, setlists: importedSetlists, settings: importedSettings } = data
+    if (importedSongs !== undefined) {
+      setSongs(importedSongs)
+      setSelectedSongId(id => importedSongs.some(song => song.id === id)
+        ? id
+        : importedSongs[0]?.id ?? null)
+    }
+    if (importedSetlists !== undefined) {
+      setSetlists(importedSetlists)
+      setSelectedSetlistId(id => importedSetlists.some(setlist => setlist.id === id)
+        ? id
+        : importedSetlists[0]?.id ?? null)
+    }
+    if (importedSettings !== undefined) setSettings(importedSettings)
+  }
 
   return (
     <div className="min-h-screen text-neutral-900 dark:text-neutral-100 overflow-x-hidden">
@@ -306,10 +303,14 @@ function SongPanel({ song, onChange, onDelete, preferSharpsGlobal }:{ song:Song;
   function removeSection(id:UUID){ patch({ sections: song.sections.filter(s=>s.id!==id) }) }
   function updateSection(id:UUID, update:Partial<Section>){ patch({ sections: song.sections.map(s=>s.id===id?{...s,...update}:s) }) }
   function moveSection(id:UUID, dir:-1|1){ const idx=song.sections.findIndex(s=>s.id===id); if(idx<0) return; const arr=[...song.sections]; const j=idx+dir; if(j<0||j>=arr.length) return; [arr[idx], arr[j]]=[arr[j], arr[idx]]; patch({ sections:arr }) }
-  function downloadJSON(filename:string, data:unknown){ const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'}); const url=URL.createObjectURL(blob); const a=document.createElement('a'); a.href=url; a.download=filename; a.click(); URL.revokeObjectURL(url) }
-  async function pickJSONFile():Promise<unknown|null>{ return await new Promise(res=>{ const inp=document.createElement('input'); inp.type='file'; inp.accept='application/json'; inp.onchange=()=>{ const f=inp.files?.[0]; if(!f) return res(null); const fr=new FileReader(); fr.onload=()=>{ try{ res(JSON.parse(String(fr.result))) }catch{ res(null) } }; fr.readAsText(f) }; inp.click() }) }
   function exportSong(){ downloadJSON(`${song.title||'cancion'}.json`, song) }
-  async function importSongReplace(){ const data=await pickJSONFile(); if(!data||typeof data!=='object') return; const s=data as Song; if(!s.id) s.id=song.id; onChange({ ...song, ...s }) }
+  async function importSongReplace(){
+    const data = await pickJSONFile()
+    if (data === undefined) return
+    const replacement = replaceSong(song, data)
+    if (replacement) onChange(replacement)
+    else window.alert('El archivo no contiene una canción válida.')
+  }
   return (
     <div>
       <div className="flex flex-wrap gap-2 items-center mb-3">
@@ -407,10 +408,14 @@ function SetlistPanel({ setlist, songs, onChange, onDelete, preferSharpsGlobal }
   function addSongToSetlist(songId:UUID){ patch({ items:[...setlist.items, { songId, transpose:0 }] }) }
   function removeItem(idx:number){ const items=[...setlist.items]; items.splice(idx,1); patch({ items }) }
   function moveItem(idx:number, dir:-1|1){ const j=idx+dir; if(j<0||j>=setlist.items.length) return; const items=[...setlist.items]; [items[idx], items[j]]=[items[j], items[idx]]; patch({ items }) }
-  function downloadJSON(filename:string, data:unknown){ const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'}); const url=URL.createObjectURL(blob); const a=document.createElement('a'); a.href=url; a.download=filename; a.click(); URL.revokeObjectURL(url) }
-  async function pickJSONFile():Promise<unknown|null>{ return await new Promise(res=>{ const inp=document.createElement('input'); inp.type='file'; inp.accept='application/json'; inp.onchange=()=>{ const f=inp.files?.[0]; if(!f) return res(null); const fr=new FileReader(); fr.onload=()=>{ try{ res(JSON.parse(String(fr.result))) }catch{ res(null) } }; fr.readAsText(f) }; inp.click() }) }
   function exportSetlist(){ downloadJSON(`${setlist.name||'setlist'}.json`, setlist) }
-  async function importSetlistReplace(){ const data=await pickJSONFile(); if(!data||typeof data!=='object') return; const sl=data as Setlist; if(!sl.id) sl.id=setlist.id; onChange({ ...setlist, ...sl }) }
+  async function importSetlistReplace(){
+    const data = await pickJSONFile()
+    if (data === undefined) return
+    const replacement = replaceSetlist(setlist, data)
+    if (replacement) onChange(replacement)
+    else window.alert('El archivo no contiene una lista de canciones válida.')
+  }
   const songMap = useMemo(()=> Object.fromEntries(songs.map(s=>[s.id, s])) as Record<string,Song>, [songs])
   return (
     <div>
